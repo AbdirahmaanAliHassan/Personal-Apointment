@@ -7,6 +7,7 @@ import {
   ArrowRight,
   Bell,
   CalendarDays,
+  Camera,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -22,8 +23,10 @@ import {
   Phone,
   Search,
   Settings,
+  StickyNote,
   Sun,
   Trash2,
+  Upload,
   UserRound,
   X,
 } from "lucide-react";
@@ -52,12 +55,32 @@ type Appointment = {
   reminders: number[];
 };
 type Preferences = { notificationsEnabled: boolean; defaultReminder: number };
-type Page = "Dashboard" | "Appointments" | "Calendar" | "Settings";
+type Profile = {
+  fullName: string;
+  email: string;
+  phoneNumber: string;
+  description: string;
+};
+type QuickNote = {
+  id: string;
+  date: string;
+  name: string;
+  phoneNumber: string;
+  senderName: string;
+  amountSent: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+};
+type QuickNoteForm = Omit<QuickNote, "id" | "createdAt" | "updatedAt">;
+type Page = "Dashboard" | "Appointments" | "Calendar" | "Quick Notes" | "My Profile" | "Settings";
 type CalendarView = "Month" | "Week" | "Day";
 
 const STORAGE_KEY = "daylight-appointments-v1";
 const PREFERENCES_KEY = "daylight-preferences-v1";
 const DELIVERED_KEY = "daylight-delivered-reminders-v1";
+const QUICK_NOTES_KEY = "daylight-quick-notes-v1";
+const PROFILE_KEY = "daylight-profile-v1";
 const REMINDERS: ReminderOption[] = [
   { value: 1440, label: "1 day before" },
   { value: 180, label: "3 hours before" },
@@ -78,6 +101,78 @@ const EMPTY_FORM = {
   status: "scheduled" as AppointmentStatus,
   reminders: [] as number[],
 };
+const EMPTY_QUICK_NOTE: QuickNoteForm = {
+  date: "",
+  name: "",
+  phoneNumber: "",
+  senderName: "",
+  amountSent: "",
+  description: "",
+};
+const EMPTY_PROFILE: Profile = {
+  fullName: "",
+  email: "",
+  phoneNumber: "",
+  description: "",
+};
+
+function openProfileDatabase(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("daylight-profile", 1);
+    request.onupgradeneeded = () => {
+      const database = request.result;
+      if (!database.objectStoreNames.contains("images")) {
+        database.createObjectStore("images");
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function getProfileImage(): Promise<Blob | null> {
+  const database = await openProfileDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction("images", "readonly");
+    const request = transaction.objectStore("images").get("profile-picture");
+    request.onsuccess = () => resolve((request.result as Blob | undefined) ?? null);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function saveProfileImage(blob: Blob | null): Promise<void> {
+  const database = await openProfileDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction("images", "readwrite");
+    const store = transaction.objectStore("images");
+    if (blob) store.put(blob, "profile-picture");
+    else store.delete("profile-picture");
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+async function compressProfileImage(file: File): Promise<Blob> {
+  if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+    throw new Error("Choose a JPG, PNG, or WebP image.");
+  }
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 512 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("The image could not be processed.");
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => blob ? resolve(blob) : reject(new Error("The image could not be compressed.")),
+      "image/jpeg",
+      0.82,
+    );
+  });
+}
 
 function localDateString(date: Date) {
   const year = date.getFullYear();
@@ -134,6 +229,18 @@ function isAppointment(value: unknown): value is Appointment {
   );
 }
 
+function isQuickNote(value: unknown): value is QuickNote {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Partial<QuickNote>;
+  return (
+    typeof item.id === "string" &&
+    ["name", "phoneNumber", "senderName", "amountSent", "description", "createdAt", "updatedAt"].every(
+      (key) => typeof item[key as keyof QuickNote] === "string",
+    ) &&
+    (item.date === undefined || typeof item.date === "string")
+  );
+}
+
 function greeting(date: Date) {
   const hour = date.getHours();
   if (hour < 12) return "Good morning";
@@ -153,6 +260,16 @@ export default function AppointmentManager() {
   const [calendarDate, setCalendarDate] = useState(() => new Date(0));
   const [selectedDate, setSelectedDate] = useState("1970-01-01");
   const [search, setSearch] = useState("");
+  const [quickNoteSearch, setQuickNoteSearch] = useState("");
+  const [quickNotes, setQuickNotes] = useState<QuickNote[]>([]);
+  const [quickNoteForm, setQuickNoteForm] = useState<QuickNoteForm>(EMPTY_QUICK_NOTE);
+  const [editingQuickNote, setEditingQuickNote] = useState<QuickNote | null>(null);
+  const [profile, setProfile] = useState<Profile>(EMPTY_PROFILE);
+  const [profileDraft, setProfileDraft] = useState<Profile>(EMPTY_PROFILE);
+  const [profileEditing, setProfileEditing] = useState(false);
+  const [profileImageBlob, setProfileImageBlob] = useState<Blob | null>(null);
+  const [profileImageUrl, setProfileImageUrl] = useState("");
+  const [pendingProfileImage, setPendingProfileImage] = useState<Blob | null>(null);
   const [statusFilter, setStatusFilter] = useState("all");
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Appointment | null>(null);
@@ -203,6 +320,40 @@ export default function AppointmentManager() {
             setDelivered(parsed as Record<string, string>);
           }
         }
+        const savedQuickNotes = localStorage.getItem(QUICK_NOTES_KEY);
+        if (savedQuickNotes) {
+          const parsed: unknown = JSON.parse(savedQuickNotes);
+          if (Array.isArray(parsed)) {
+            setQuickNotes(
+              parsed
+                .filter(isQuickNote)
+                .map((note) => ({ ...note, date: note.date ?? "" })),
+            );
+          }
+        }
+        const savedProfile = localStorage.getItem(PROFILE_KEY);
+        if (savedProfile) {
+          const parsed: unknown = JSON.parse(savedProfile);
+          if (parsed && typeof parsed === "object") {
+            const value = parsed as Partial<Profile>;
+            const loadedProfile = {
+              fullName: typeof value.fullName === "string" ? value.fullName : "",
+              email: typeof value.email === "string" ? value.email : "",
+              phoneNumber: typeof value.phoneNumber === "string" ? value.phoneNumber : "",
+              description: typeof value.description === "string" ? value.description : "",
+            };
+            setProfile(loadedProfile);
+            setProfileDraft(loadedProfile);
+          }
+        }
+        void getProfileImage()
+          .then((blob) => {
+            if (blob) {
+              setProfileImageBlob(blob);
+              setProfileImageUrl(URL.createObjectURL(blob));
+            }
+          })
+          .catch((error) => console.error("Could not load the profile picture.", error));
         if ("Notification" in window) setNotificationPermission(Notification.permission);
         setDarkMode(localStorage.getItem("daylight-dark-mode") === "true");
       } catch (error) {
@@ -229,6 +380,11 @@ export default function AppointmentManager() {
     if (!hydrated) return;
     localStorage.setItem(DELIVERED_KEY, JSON.stringify(delivered));
   }, [delivered, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    localStorage.setItem(QUICK_NOTES_KEY, JSON.stringify(quickNotes));
+  }, [quickNotes, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -333,6 +489,87 @@ export default function AppointmentManager() {
   const selectedAppointments = sortedAppointments.filter(
     (item) => item.date === selectedDate && item.status !== "cancelled",
   );
+  const visibleQuickNotes = [...quickNotes]
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+    .filter((note) => {
+      const query = quickNoteSearch.trim().toLowerCase();
+      return (
+        !query ||
+        note.name.toLowerCase().includes(query) ||
+        note.phoneNumber.toLowerCase().includes(query)
+      );
+    });
+
+  function saveQuickNote(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = quickNoteForm.name.trim();
+    if (!name) {
+      setNotice("Add a name to save this note.");
+      return;
+    }
+    const now = new Date().toISOString();
+    if (editingQuickNote) {
+      setQuickNotes((current) =>
+        current.map((note) =>
+          note.id === editingQuickNote.id
+            ? {
+                ...note,
+                ...quickNoteForm,
+                date: quickNoteForm.date,
+                name,
+                phoneNumber: quickNoteForm.phoneNumber.trim(),
+                senderName: quickNoteForm.senderName.trim(),
+                amountSent: quickNoteForm.amountSent.trim(),
+                description: quickNoteForm.description.trim(),
+                updatedAt: now,
+              }
+            : note,
+        ),
+      );
+      setNotice("Quick note updated.");
+    } else {
+      setQuickNotes((current) => [
+        {
+          id: createId(),
+          ...quickNoteForm,
+          date: quickNoteForm.date,
+          name,
+          phoneNumber: quickNoteForm.phoneNumber.trim(),
+          senderName: quickNoteForm.senderName.trim(),
+          amountSent: quickNoteForm.amountSent.trim(),
+          description: quickNoteForm.description.trim(),
+          createdAt: now,
+          updatedAt: now,
+        },
+        ...current,
+      ]);
+      setNotice("Quick note saved.");
+    }
+    setEditingQuickNote(null);
+    setQuickNoteForm(EMPTY_QUICK_NOTE);
+  }
+
+  function editQuickNote(note: QuickNote) {
+    setEditingQuickNote(note);
+    setQuickNoteForm({
+      date: note.date ?? "",
+      name: note.name,
+      phoneNumber: note.phoneNumber,
+      senderName: note.senderName,
+      amountSent: note.amountSent,
+      description: note.description,
+    });
+  }
+
+  function deleteQuickNote(note: QuickNote) {
+    if (!window.confirm(`Delete the quick note for ${note.name}?`)) return;
+    setQuickNotes((current) => current.filter((item) => item.id !== note.id));
+    if (editingQuickNote?.id === note.id) {
+      setEditingQuickNote(null);
+      setQuickNoteForm(EMPTY_QUICK_NOTE);
+    }
+    setNotice("Quick note deleted.");
+  }
 
   function openNewAppointment(date = selectedDate) {
     setEditing(null);
@@ -535,6 +772,68 @@ export default function AppointmentManager() {
     setNotice("All appointment data has been cleared.");
   }
 
+  async function uploadProfileImage(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const compressed = await compressProfileImage(file);
+      setPendingProfileImage(compressed);
+      setProfileEditing(true);
+      if (profileImageUrl.startsWith("blob:")) URL.revokeObjectURL(profileImageUrl);
+      setProfileImageUrl(URL.createObjectURL(compressed));
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not process the profile picture.");
+    }
+  }
+
+  async function saveProfile() {
+    const nextProfile = {
+      fullName: profileDraft.fullName.trim(),
+      email: profileDraft.email.trim(),
+      phoneNumber: profileDraft.phoneNumber.trim(),
+      description: profileDraft.description.trim(),
+    };
+    try {
+      if (pendingProfileImage !== null) {
+        await saveProfileImage(pendingProfileImage);
+        setProfileImageBlob(pendingProfileImage);
+        setPendingProfileImage(null);
+      }
+      localStorage.setItem(PROFILE_KEY, JSON.stringify(nextProfile));
+      setProfile(nextProfile);
+      setProfileDraft(nextProfile);
+      setProfileEditing(false);
+      setNotice("Profile changes saved.");
+    } catch (error) {
+      console.error("Could not save the profile.", error);
+      setNotice("Could not save the profile picture.");
+    }
+  }
+
+  function cancelProfileChanges() {
+    setProfileDraft(profile);
+    setPendingProfileImage(null);
+    if (profileImageUrl.startsWith("blob:")) URL.revokeObjectURL(profileImageUrl);
+    if (profileImageBlob) setProfileImageUrl(URL.createObjectURL(profileImageBlob));
+    else setProfileImageUrl("");
+    setProfileEditing(false);
+  }
+
+  async function removeProfilePicture() {
+    try {
+      await saveProfileImage(null);
+      setProfileImageBlob(null);
+      setPendingProfileImage(null);
+      if (profileImageUrl.startsWith("blob:")) URL.revokeObjectURL(profileImageUrl);
+      setProfileImageUrl("");
+      setNotice("Profile picture removed.");
+    } catch (error) {
+      console.error("Could not remove the profile picture.", error);
+      setNotice("Could not remove the profile picture.");
+    }
+  }
+
   function shiftCalendar(amount: number) {
     if (calendarView === "Month") {
       setCalendarDate(new Date(calendarDate.getFullYear(), calendarDate.getMonth() + amount, 1));
@@ -550,6 +849,8 @@ export default function AppointmentManager() {
     { name: "Dashboard", icon: LayoutDashboard },
     { name: "Appointments", icon: CalendarDays },
     { name: "Calendar", icon: CalendarDays },
+    { name: "Quick Notes", icon: StickyNote },
+    { name: "My Profile", icon: UserRound },
     { name: "Settings", icon: Settings },
   ];
 
@@ -590,8 +891,10 @@ export default function AppointmentManager() {
           </button>
         </div>
         <div className="profile-card">
-          <div className="avatar">Y</div>
-          <div className="profile-text"><strong>Your space</strong><span>Personal account</span></div>
+          <button className="profile-card-avatar" aria-label="Open My Profile" onClick={() => setPage("My Profile")}>
+            {profileImageUrl ? <img src={profileImageUrl} alt="" /> : <span>{profile.fullName ? profile.fullName.charAt(0).toUpperCase() : "Y"}</span>}
+          </button>
+          <div className="profile-text"><strong>{profile.fullName || "Your space"}</strong><span>Personal account</span></div>
           <button
             className="icon-button profile-theme"
             title={darkMode ? "Switch to light mode" : "Switch to dark mode"}
@@ -618,7 +921,9 @@ export default function AppointmentManager() {
               <Bell size={17} />
               {preferences.notificationsEnabled && <span />}
             </button>
-            <button className="avatar top-avatar" aria-label="Personal account">Y</button>
+            <button className="avatar top-avatar profile-card-avatar" aria-label="Open My Profile" onClick={() => setPage("My Profile")}>
+              {profileImageUrl ? <img src={profileImageUrl} alt="" /> : <span>{profile.fullName ? profile.fullName.charAt(0).toUpperCase() : "Y"}</span>}
+            </button>
           </div>
         </header>
 
@@ -769,6 +1074,100 @@ export default function AppointmentManager() {
                     {selectedAppointments.length ? selectedAppointments.map((item) => <AppointmentRow compact key={item.id} appointment={item} onEdit={openEditAppointment} onDelete={deleteAppointment} onStatus={updateStatus} now={now} />) : <div className="selected-empty"><CalendarDays size={21} /><strong>A clear day</strong><span>No appointments scheduled.</span></div>}
                   </div>
                   <button className="outline-button full-button" onClick={() => openNewAppointment(selectedDate)}><Plus size={16} /> Add appointment</button>
+                </div>
+              </section>
+            </>
+          )}
+
+          {page === "Quick Notes" && (
+            <>
+              <section className="welcome-row compact-welcome">
+                <div><div className="eyebrow"><span className="eyebrow-dot" /> QUICK INFORMATION</div><h1>Quick Notes<span className="heading-period">.</span></h1><p className="page-subtitle">Keep important people and transaction details together.</p></div>
+              </section>
+              <section className="quick-notes-layout">
+                <div className="panel quick-note-form-panel">
+                  <div className="panel-heading">
+                    <div><h2>{editingQuickNote ? "Edit note" : "New note"}</h2><p>{editingQuickNote ? "Update the saved information." : "Record information quickly."}</p></div>
+                  </div>
+                  <form onSubmit={saveQuickNote}>
+                    <label className="form-field full-field"><span>Date</span><input type="date" value={quickNoteForm.date} onChange={(event) => setQuickNoteForm({ ...quickNoteForm, date: event.target.value })} /></label>
+                    <label className="form-field full-field"><span>Name</span><input required maxLength={100} placeholder="Person's name" value={quickNoteForm.name} onChange={(event) => setQuickNoteForm({ ...quickNoteForm, name: event.target.value })} /></label>
+                    <label className="form-field full-field"><span>Phone Number</span><input type="tel" maxLength={30} placeholder="Contact number" value={quickNoteForm.phoneNumber} onChange={(event) => setQuickNoteForm({ ...quickNoteForm, phoneNumber: event.target.value })} /></label>
+                    <label className="form-field full-field"><span>Sender Name</span><input maxLength={100} placeholder="Who sent the money?" value={quickNoteForm.senderName} onChange={(event) => setQuickNoteForm({ ...quickNoteForm, senderName: event.target.value })} /></label>
+                    <label className="form-field full-field"><span>Amount Sent</span><input maxLength={100} placeholder="Amount received or sent" value={quickNoteForm.amountSent} onChange={(event) => setQuickNoteForm({ ...quickNoteForm, amountSent: event.target.value })} /></label>
+                    <label className="form-field full-field"><span>Additional Description</span><textarea rows={4} maxLength={1000} placeholder="Transaction details or what you discussed..." value={quickNoteForm.description} onChange={(event) => setQuickNoteForm({ ...quickNoteForm, description: event.target.value })} /></label>
+                    <div className="quick-note-form-actions">
+                      {editingQuickNote && <button className="cancel-button" type="button" onClick={() => { setEditingQuickNote(null); setQuickNoteForm(EMPTY_QUICK_NOTE); }}>Cancel</button>}
+                      <button className="primary-button" type="submit">{editingQuickNote ? "Save changes" : <><Plus size={16} /> Save</>}</button>
+                    </div>
+                  </form>
+                </div>
+
+                <div className="panel quick-note-list-panel">
+                  <div className="quick-note-toolbar">
+                    <div><h2>Saved notes</h2><p>{quickNotes.length} {quickNotes.length === 1 ? "note" : "notes"} saved</p></div>
+                    <div className="search-box"><Search size={17} /><input aria-label="Search quick notes" placeholder="Search name or phone..." value={quickNoteSearch} onChange={(event) => setQuickNoteSearch(event.target.value)} /></div>
+                  </div>
+                  {visibleQuickNotes.length ? (
+                    <div className="quick-note-list">
+                      {visibleQuickNotes.map((note) => (
+                        <article className="quick-note-card" key={note.id}>
+                          <div className="quick-note-card-heading">
+                            <div><h3>{note.name}</h3><span>{formatDate(new Date(note.updatedAt), { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })}</span></div>
+                            <div className="quick-note-actions">
+                              <button className="outline-button" type="button" onClick={() => editQuickNote(note)}>Edit</button>
+                              <button className="icon-button quick-note-delete" type="button" aria-label={`Delete note for ${note.name}`} onClick={() => deleteQuickNote(note)}><Trash2 size={16} /></button>
+                            </div>
+                          </div>
+                          <dl className="quick-note-details">
+                            {note.date && <div><dt>Date</dt><dd>{formatDate(new Date(`${note.date}T12:00:00`), { month: "short", day: "numeric", year: "numeric" })}</dd></div>}
+                            {note.phoneNumber && <div><dt>Phone Number</dt><dd>{note.phoneNumber}</dd></div>}
+                            {note.senderName && <div><dt>Sender Name</dt><dd>{note.senderName}</dd></div>}
+                            {note.amountSent && <div><dt>Amount Sent</dt><dd>{note.amountSent}</dd></div>}
+                            {note.description && <div className="quick-note-description"><dt>Additional Description</dt><dd>{note.description}</dd></div>}
+                          </dl>
+                        </article>
+                      ))}
+                    </div>
+                  ) : (
+                    <EmptyState icon={StickyNote} title={quickNoteSearch ? "No notes found" : "No quick notes yet"} description={quickNoteSearch ? "Try another name or phone number." : "Add your first note using the form."} onClick={() => setQuickNoteSearch("")} />
+                  )}
+                </div>
+              </section>
+            </>
+          )}
+
+          {page === "My Profile" && (
+            <>
+              <section className="welcome-row compact-welcome">
+                <div><div className="eyebrow"><span className="eyebrow-dot" /> PERSONAL INFORMATION</div><h1>My Profile<span className="heading-period">.</span></h1><p className="page-subtitle">Manage the details shown across your personal space.</p></div>
+                <button className="outline-button" type="button" onClick={() => setProfileEditing(true)}><Camera size={15} /> Edit Profile</button>
+              </section>
+              <section className="profile-page-layout">
+                <div className="panel profile-summary-card">
+                  <div className="profile-photo-wrap">
+                    {profileImageUrl ? <img className="profile-photo" src={profileImageUrl} alt="Profile" /> : <div className="profile-photo profile-photo-placeholder">{profile.fullName ? profile.fullName.charAt(0).toUpperCase() : "Y"}</div>}
+                  </div>
+                  <h2>{profile.fullName || "Your name"}</h2>
+                  <p>{profile.email || "Add your email address"}</p>
+                  {profile.description && <div className="profile-description">{profile.description}</div>}
+                  <label className="outline-button profile-upload-button">
+                    <Upload size={15} /> Upload Photo
+                    <input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => void uploadProfileImage(event)} />
+                  </label>
+                  {profileImageUrl && <button className="profile-remove-button" type="button" onClick={() => void removeProfilePicture()}>Remove photo</button>}
+                </div>
+                <div className="panel profile-form-card">
+                  <div className="panel-heading"><div><h2>Personal information</h2><p>{profileEditing ? "Update your profile details." : "Your saved personal details."}</p></div></div>
+                  <form onSubmit={(event) => { event.preventDefault(); void saveProfile(); }}>
+                    <div className="form-grid">
+                      <label className="form-field"><span>Full Name</span><input required maxLength={100} placeholder="Your full name" disabled={!profileEditing} value={profileDraft.fullName} onChange={(event) => setProfileDraft({ ...profileDraft, fullName: event.target.value })} /></label>
+                      <label className="form-field"><span>Email Address</span><input type="email" maxLength={150} placeholder="you@example.com" disabled={!profileEditing} value={profileDraft.email} onChange={(event) => setProfileDraft({ ...profileDraft, email: event.target.value })} /></label>
+                      <label className="form-field full-field"><span>Phone Number</span><input type="tel" maxLength={30} placeholder="Your phone number" disabled={!profileEditing} value={profileDraft.phoneNumber} onChange={(event) => setProfileDraft({ ...profileDraft, phoneNumber: event.target.value })} /></label>
+                    </div>
+                    <label className="form-field full-field"><span>Personal Description</span><textarea rows={4} maxLength={500} placeholder="A short description about you..." disabled={!profileEditing} value={profileDraft.description} onChange={(event) => setProfileDraft({ ...profileDraft, description: event.target.value })} /></label>
+                    {profileEditing && <div className="quick-note-form-actions"><button className="cancel-button" type="button" onClick={cancelProfileChanges}>Cancel</button><button className="primary-button" type="submit">Save Changes</button></div>}
+                  </form>
                 </div>
               </section>
             </>
